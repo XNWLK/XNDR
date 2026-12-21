@@ -12,6 +12,11 @@ const { lua, lauxlib, lualib, to_luastring, to_jsstring } = require(FENGARI);
 const spellsSrc = fs.readFileSync(path.join(ROOT, 'XNDR', 'Spells.lua'), 'utf8');
 const names = [];
 for (const m of spellsSrc.matchAll(/^\t\[(\d+)\] = \{[^}]*\}, -- (.+?)(?: -> .*)?$/gm)) names.push('[' + m[1] + ']=' + JSON.stringify(m[2]));
+// debuffs named differently from their spell (Charge -> Charge Stun): the 6th field of the entry
+for (const m of spellsSrc.matchAll(/^\t\[\d+\] = \{([^}]*)\}, -- .+? -> (.+)$/gm)) {
+  const aura = m[1].split(', ')[5];
+  if (aura && /^\d+$/.test(aura)) names.push('[' + aura + ']=' + JSON.stringify(m[2]));
+}
 names.push('[13754]="Improved Kick"');
 
 const GAME = `
@@ -32,7 +37,8 @@ CLASS = "ROGUE"
 function UnitClass(u) return CLASS, CLASS end
 STANDARD_TEXT_FONT = "font"
 
--- enemy players: UNITS[token] = {guid, name, ids = {aura instance IDs}, near = true/false/nil, hidden = auras unreadable}
+-- enemy players: UNITS[token] = {guid, name, ids = {aura instance ID = spell ID}, near = true/false/nil,
+-- hidden = auras unreadable, readable = debuff names readable (out of combat)}
 UNITS = {}
 local function U(u) return UNITS[u] end
 function UnitExists(u) return U(u) ~= nil end
@@ -55,8 +61,13 @@ C_UnitAuras = {
   GetAuraDataByIndex = function(u, i, filter) -- in combat: names are secret
     local x = U(u); if not x then return nil end
     local n = 0
-    for id in pairs(x.ids) do n = n + 1; if n == i then return {name = SECRET} end end
+    for id, spell in pairs(x.ids) do n = n + 1; if n == i then return {name = x.readable and NAMES[spell] or SECRET} end end
     return nil
+  end,
+  GetAuraDataByAuraInstanceID = function(u, id)
+    local x = U(u); if not x or not x.ids[id] then return nil end
+    if not x.readable then return {name = SECRET, spellId = SECRET} end
+    return {name = NAMES[x.ids[id]], spellId = x.ids[id]}
   end,
 }
 
@@ -124,8 +135,10 @@ function CAST(spellID, unit, landsOn, caster)
   local guid = "cast" .. math.random(1e9)
   if caster == "player" then FIRE("UNIT_SPELLCAST_SENT", "player", U(unit) and U(unit).name or "", guid, spellID)
   else FIRE("UNIT_SPELLCAST_START", "pet", guid, spellID) end
-  for _, v in ipairs(landsOn or {unit}) do U(v).ids[NEXT_AURA] = true; LAST_AURA = NEXT_AURA; NEXT_AURA = NEXT_AURA + 1 end
+  local function Land() for _, v in ipairs(landsOn or {unit}) do U(v).ids[NEXT_AURA] = DEBUFF or spellID; LAST_AURA = NEXT_AURA; NEXT_AURA = NEXT_AURA + 1 end end
+  if not FLIGHT then Land() end
   FIRE("UNIT_SPELLCAST_SUCCEEDED", caster, guid, spellID)
+  if FLIGHT then ADVANCE(FLIGHT) Land() end
   ADVANCE(1)
   return LAST_AURA
 end
@@ -144,7 +157,7 @@ function TIMER(unit, i)
   for _, f in ipairs(FRAMES) do if f.unit == unit and f.icons then return tonumber(f.icons[i or 1].Timer.text) end end
 end
 function RESET() for k in pairs(UNITS) do UNITS[k] = nil end; FIRE("UNIT_SPELLCAST_SUCCEEDED", "player", "x", 0); SlashCmdList.XNDR("clear"); CHAT = {} end
-function NEWENEMY(unit, guid, name) UNITS[unit] = {guid = guid, name = name, ids = {}, near = true} end
+function NEWENEMY(unit, guid, name) UNITS[unit] = {guid = guid, name = name, ids = {}, near = true} FLIGHT = nil DEBUFF = nil end
 `;
 
 const L = lauxlib.luaL_newstate();
@@ -188,11 +201,49 @@ scene('each player keeps their own DR', `RESET() NEWENEMY("target", "P1", "Bob")
 scene('countdown: full sap (45 s) + 18 s reset', `RESET() NEWENEMY("target", "P1", "Bob") CAST(11297, "target") return TIMER("target")`, '63');
 scene('a CC that breaks early starts the reset from then', `RESET() NEWENEMY("target", "P1", "Bob")
   local aura = CAST(11297, "target") ADVANCE(4) UNITS.target.ids[aura] = nil ADVANCE(0.2) return TIMER("target")`, '18');
+scene('a CC a talent makes longer keeps the countdown going', `RESET() NEWENEMY("target", "P1", "Bob")
+  local aura = CAST(1776, "target") ADVANCE(5.5) local a = TIMER("target") UNITS.target.ids[aura] = nil ADVANCE(3)
+  return a .. " " .. TIMER("target")`, '18 15');
+scene('a CC landing with a DoT is not made longer', `RESET() NEWENEMY("target", "P1", "Bob")
+  CAST(1776, "target", {"target", "target"}) ADVANCE(5.5) return TIMER("target")`, '16');
+scene('a CC never runs more than 5 s past its length', `RESET() NEWENEMY("target", "P1", "Bob")
+  CAST(1776, "target") for i = 1, 9 do ADVANCE(1) end return TIMER("target")`, '17');
 scene('kick without improved kick adds nothing', `RESET() NEWENEMY("target", "P1", "Bob") CAST(1766, "target") return SHOWN("target")`, '');
 scene('kick with improved kick silences', `RESET() NEWENEMY("target", "P1", "Bob") KNOWN[13754] = true
   CAST(1766, "target") KNOWN[13754] = nil return SHOWN("target")`, 'silence 1');
 scene('debuffs unreadable: counted anyway', `RESET() NEWENEMY("target", "P1", "Bob") UNITS.target.hidden = true
   CAST(1833, "target") return SHOWN("target")`, 'stun 1');
+
+// a warrior: Charge's debuff is called Charge Stun; grenades fly before they land
+run('CLASS = "WARRIOR" KNOWN = {[100]=true} FIRE("SPELLS_CHANGED")');
+scene('charge counts its Charge Stun when names are readable', `RESET() NEWENEMY("target", "P1", "Bob") UNITS.target.readable = true
+  DEBUFF = 7922 FLIGHT = 1.0 CAST(100, "target") return SHOWN("target")`, 'stun 1');
+scene('charge: a debuff with another name is not it', `RESET() NEWENEMY("target", "P1", "Bob") UNITS.target.readable = true
+  DEBUFF = 6770 CAST(100, "target") return SHOWN("target")`, '');
+scene('grenade from afar: lands after 1.6 s, counted', `RESET() NEWENEMY("target", "P1", "Bob")
+  FLIGHT = 1.6 CAST(4068, "target") return SHOWN("target")`, 'stun 1');
+scene('grenade: nothing by 2.5 s, not counted', `RESET() NEWENEMY("target", "P1", "Bob")
+  FLIGHT = 2.5 CAST(4068, "target") return SHOWN("target")`, '');
+scene('a grenade that missed does not take a Gouge that landed meanwhile', `RESET() NEWENEMY("target", "P1", "Bob")
+  FIRE("UNIT_SPELLCAST_SENT", "player", "Bob", "g1", 4068) FIRE("UNIT_SPELLCAST_SUCCEEDED", "player", "g1", 4068) ADVANCE(0.5)
+  FIRE("UNIT_SPELLCAST_SENT", "player", "Bob", "g2", 1776) UNITS.target.ids[500] = 1776 FIRE("UNIT_SPELLCAST_SUCCEEDED", "player", "g2", 1776)
+  ADVANCE(3) return SHOWN("target")`, 'incapacitate 1');
+scene('a grenade and a Gouge that both land both count', `RESET() NEWENEMY("target", "P1", "Bob")
+  FIRE("UNIT_SPELLCAST_SENT", "player", "Bob", "g1", 4068) FIRE("UNIT_SPELLCAST_SUCCEEDED", "player", "g1", 4068) ADVANCE(0.5)
+  FIRE("UNIT_SPELLCAST_SENT", "player", "Bob", "g2", 1776) UNITS.target.ids[500] = 1776 FIRE("UNIT_SPELLCAST_SUCCEEDED", "player", "g2", 1776)
+  ADVANCE(1.1) UNITS.target.ids[501] = 4068 ADVANCE(2) return SHOWN("target")`, 'stun 1, incapacitate 1');
+scene('a grenade that landed before the next cast was sent still counts', `RESET() NEWENEMY("target", "P1", "Bob")
+  FIRE("UNIT_SPELLCAST_SENT", "player", "Bob", "g1", 4068) FIRE("UNIT_SPELLCAST_SUCCEEDED", "player", "g1", 4068) ADVANCE(0.2)
+  UNITS.target.ids[501] = 4068 ADVANCE(0.05) FIRE("UNIT_SPELLCAST_SENT", "player", "Bob", "g2", 1776) FIRE("UNIT_SPELLCAST_SUCCEEDED", "player", "g2", 1776)
+  ADVANCE(3) return SHOWN("target")`, 'stun 1');
+scene('a plain cast still waits only 0.8 s', `RESET() NEWENEMY("target", "P1", "Bob")
+  FLIGHT = 1.0 CAST(1833, "target") return SHOWN("target")`, '');
+
+// a hunter: Counterattack and Entrapment are random roots now (build 71542)
+run('CLASS = "HUNTER" KNOWN = {[19306]=true} FIRE("SPELLS_CHANGED")');
+scene('counterattack is a random root', `RESET() NEWENEMY("target", "P1", "Bob") CAST(19306, "target") return SHOWN("target")`, 'randomroot 1');
+scene('random roots and roots are separate', `RESET() NEWENEMY("target", "P1", "Bob") CAST(19306, "target") CAST(339, "target")
+  return SHOWN("target")`, 'root 1, randomroot 1');
 
 // a priest: Psychic Scream around you, on the target and focus
 run('CLASS = "PRIEST" KNOWN = {[8122]=true, [15487]=true, [605]=true} FIRE("SPELLS_CHANGED")');
@@ -209,6 +260,7 @@ scene('priest groups in test mode', 'SlashCmdList.XNDR("test") ADVANCE(0.1) loca
 // a warlock: Fear and the succubus's Seduction share one group and one split icon
 run('CLASS = "WARLOCK" KNOWN = {[5782]=true, [6215]=true} FIRE("SPELLS_CHANGED")');
 scene('fear then seduction = one group, 2 applications', `RESET() NEWENEMY("target", "P1", "Bob") NEWENEMY("pettarget", "P1", "Bob")
+  UNITS.pettarget.ids = UNITS.target.ids -- the same player
   CAST(6215, "target") ADVANCE(2) CAST(6358, "pettarget", {"pettarget"}, "pet") return SHOWN("target")`, 'fear 2');
 scene('the fear icon is Fear + Seduction', `for _, f in ipairs(FRAMES) do if f.unit == "target" and f.icons then
   SlashCmdList.XNDR("test") ADVANCE(0.1) local i = f.icons[1] local s = i.Texture.texture .. " + " .. tostring(i.Texture2.texture) SlashCmdList.XNDR("test") return s end end`,

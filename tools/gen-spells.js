@@ -25,13 +25,24 @@ function csv(table) {
   return rows.filter(r => r.length > 1).map(r => Object.fromEntries(head.map((k, i) => [k, r[i]])));
 }
 
-// Forever's DiminishType bits -> XNDR's group keys (bit 2 = a few NPC snares, bit 256 = Distract: not shown)
-const GROUPS = { 1: 'root', 4: 'stun', 8: 'charm', 16: 'incapacitate', 32: 'fear', 64: 'silence', 128: 'kidney', 512: 'randomstun' };
+// Forever's DiminishType bits -> XNDR's group keys. 1024 came in build 71542 (Entrapment, Frostbite, Improved Wing
+// Clip, Improved Hamstring, Counterattack): talent-proc roots, the root twin of 512.
+const GROUPS = { 1: 'root', 4: 'stun', 8: 'charm', 16: 'incapacitate', 32: 'fear', 64: 'silence', 128: 'kidney', 512: 'randomstun',
+  1024: 'randomroot' };
+// known and not shown: 2 = a few NPC snares, 256 = Distract
+const IGNORED = new Set(['2', '256']);
 
 const build = fs.readFileSync(path.join(DB, 'BUILD.txt'), 'utf8').trim();
 const names = new Map(csv('SpellName').map(r => [r.ID, r.Name_lang]));
 const drType = new Map();
 for (const r of csv('SpellCategories')) if (r.DifficultyID === '0' && r.DiminishType !== '0') drType.set(r.SpellID, r.DiminishType);
+// a group this script doesn't know: stop, so a new one is never dropped without anyone noticing
+const unknown = [...drType].filter(([, t]) => !GROUPS[t] && !IGNORED.has(t));
+if (unknown.length) {
+  console.error('Unknown DR group(s) in build ' + build + ': ' + [...new Set(unknown.map(u => u[1]))].join(', ') + '\n' +
+    unknown.map(([id, t]) => '  ' + t + '  ' + id + ' ' + names.get(id)).join('\n') + '\nAdd them to GROUPS or IGNORED in tools/gen-spells.js.');
+  process.exit(1);
+}
 const effects = {};
 for (const e of csv('SpellEffect')) if (e.DifficultyID === '0') (effects[e.SpellID] = effects[e.SpellID] || []).push(e);
 const durations = new Map(csv('SpellDuration').map(r => [r.ID, r]));
@@ -48,6 +59,14 @@ for (const r of csv('SkillLineAbility')) {
 for (const r of csv('TraitDefinition')) if (r.SpellID !== '0' && !usable.has(r.SpellID)) usable.set(r.SpellID, 'talent');
 // items: only "Use:" effects (trigger type 0), not equip or chance-on-hit procs
 for (const r of csv('ItemEffect')) if (r.TriggerType === '0' && r.SpellID !== '0' && !usable.has(r.SpellID)) usable.set(r.SpellID, 'item');
+// spells a talent or ability swaps in on the action bar (aura 332: misc value = the old spell, base points = the new
+// one), e.g. Turn Evil in place of Turn Undead (build 71542)
+for (const [id, from] of [...usable]) {
+  for (const e of effects[id] || []) {
+    const swapIn = String(Math.round(Number(e.EffectBasePointsF)));
+    if (e.Effect === '6' && e.EffectAura === '332' && swapIn !== '0' && !usable.has(swapIn)) usable.set(swapIn, from + ' (swap)');
+  }
+}
 // passive spells (talents, auras) are never cast, so they never show up as a cast
 const PASSIVE = 0x40;
 const isPassive = id => { const m = misc.get(id); return m && (Number(m.Attributes_0) & PASSIVE) !== 0; };
@@ -60,6 +79,24 @@ const TALENT_SILENCES = [
   { names: ['Shield Bash'], silence: '18498', talent: 12311 },   // Improved Shield Bash -> Silenced
   { names: ['Counterspell'], silence: '18469', talent: 11255 },  // Improved Counterspell -> Counterspell - Silenced
 ];
+
+// the longest a cast can take to reach its target: a thrown bomb or a missile flies (range / speed, plus any launch
+// delay), a charge runs there. XNDR keeps looking for the debuff at least this long.
+const ranges = new Map(csv('SpellRange').map(r => [r.ID, r]));
+const CHARGE_SPEED = 20; // yards per second; the data has no charge speed, and slow is the safe guess
+function flight(castID, auraID) {
+  const m = misc.get(castID) || {};
+  const r = ranges.get(m.RangeIndex);
+  const reach = r ? Number(r.RangeMax_0) : 0;
+  if (!(reach > 0 && reach < 1000)) return 0;
+  let longest = 0;
+  for (const id of new Set([castID, auraID])) {
+    const s = misc.get(id) || {};
+    if (Number(s.Speed) > 0) longest = Math.max(longest, Number(s.LaunchDelay || 0) + reach / Number(s.Speed));
+  }
+  if ((effects[castID] || []).some(e => e.Effect === '96')) longest = Math.max(longest, reach / CHARGE_SPEED);
+  return Math.ceil(longest * 10) / 10;
+}
 
 function seconds(spellID) {
   const m = misc.get(spellID);
@@ -111,7 +148,7 @@ for (const [id, from] of usable) {
   const found = findDR(id, 0, null);
   if (!found) continue;
   out.push({ id: Number(id), name: names.get(id), from, group: found.group, aura: found.aura,
-    auraName: names.get(found.aura), dur: seconds(found.aura), area: found.area });
+    auraName: names.get(found.aura), dur: seconds(found.aura), area: found.area, flight: flight(id, found.aura) });
 }
 const talentLinks = [];
 for (const link of TALENT_SILENCES) {
@@ -120,7 +157,7 @@ for (const link of TALENT_SILENCES) {
     if (out.find(o => o.id === Number(id))) continue;
     const dur = seconds(link.silence);
     out.push({ id: Number(id), name: names.get(id), from, group: 'silence', aura: link.silence,
-      auraName: names.get(link.silence), dur, area: false, talent: link.talent });
+      auraName: names.get(link.silence), dur, area: false, talent: link.talent, flight: flight(id, link.silence) });
     talentLinks.push(id);
   }
 }
@@ -128,19 +165,22 @@ out.sort((a, b) => a.group.localeCompare(b.group) || a.name.localeCompare(b.name
 
 if (review) {
   for (const o of out) console.log([o.group.padEnd(12), String(o.id).padEnd(8), o.name.padEnd(28), (o.from || '').slice(0, 22).padEnd(22),
-    ('-> ' + o.aura + ' ' + o.auraName).padEnd(36), (o.dur === null ? '?' : o.dur + 's').padEnd(6), o.area || '', o.talent ? 'talent ' + o.talent : ''].join(' '));
+    ('-> ' + o.aura + ' ' + o.auraName).padEnd(36), (o.dur === null ? '?' : o.dur + 's').padEnd(6), (o.area || '').padEnd(6), o.flight > 0.8 ? 'flies ' + o.flight + 's' : '', o.talent ? 'talent ' + o.talent : ''].join(' '));
   const count = {}; for (const o of out) count[o.group] = (count[o.group] || 0) + 1;
   console.log(out.length, 'spells', JSON.stringify(count));
   process.exit(0);
 }
 
 const lua = ['-- GENERATED by tools/gen-spells.js from WoW: Forever ' + build + ' game data. Do not edit by hand.',
-  '-- [spell ID] = {DR group, debuff length in seconds (PvP length where the game has one), area, talent needed}',
+    '-- [spell ID] = {DR group, debuff length in seconds (PvP length where the game has one), area, talent needed,',
+  '--               longest flight in seconds, the debuff\'s spell ID when its name differs from the cast\'s}',
   '-- area: "caster" = enemies around you, "dest" = around a point or your target, nil = your target only',
   'XNDR_BUILD = "' + build + '"', 'XNDR_SPELLS = {'];
 for (const o of out) {
   const parts = ['"' + o.group + '"', o.dur === null ? 'nil' : String(o.dur), o.area ? '"' + o.area + '"' : 'nil'];
-  if (o.talent) parts.push(String(o.talent));
+  parts.push(o.talent ? String(o.talent) : 'nil');
+  parts.push(o.flight > 0.8 ? String(o.flight) : 'nil'); // the checks at 0.3 and 0.8 s cover shorter flights
+  parts.push(o.auraName !== o.name ? String(o.aura) : 'nil');
   while (parts[parts.length - 1] === 'nil') parts.pop();
   lua.push('\t[' + o.id + '] = {' + parts.join(', ') + '}, -- ' + o.name + (o.auraName !== o.name ? ' -> ' + o.auraName : ''));
 }

@@ -18,13 +18,13 @@ local function Plain(value)
 	return value
 end
 
-local SPELLS = XNDR_SPELLS or {} -- [spell ID] = {group, seconds, area, talent}
+local SPELLS = XNDR_SPELLS or {} -- [spell ID] = {group, seconds, area, talent, flight, debuff spell ID}
 
 -- the DR groups of WoW: Forever, in the order they are shown
-local GROUP_ORDER = {"stun", "kidney", "randomstun", "incapacitate", "fear", "charm", "silence", "root"}
+local GROUP_ORDER = {"stun", "kidney", "randomstun", "incapacitate", "fear", "charm", "silence", "root", "randomroot"}
 local GROUP_NAMES = {
 	stun = "Stuns", kidney = "Kidney Shot", randomstun = "Random stuns", incapacitate = "Incapacitates",
-	fear = "Fears", charm = "Mind Control", silence = "Silences", root = "Roots",
+	fear = "Fears", charm = "Mind Control", silence = "Silences", root = "Roots", randomroot = "Random roots",
 }
 
 -- which spells give a group its icon: the first two of these you know, split along the diagonal
@@ -37,7 +37,8 @@ local ICON_SPELLS = {
 	fear = {5782, 6358, 8122, 5246, 5484, 1513, 2878},
 	charm = {605, 1098},
 	silence = {15487, 1766, 2139, 72},
-	root = {339, 122, 19185},
+	root = {339, 122},
+	randomroot = {19306, 19185, 12494},
 }
 -- when you know none of them (engineering bombs, or a class without that kind of CC)
 local FALLBACK_ICONS = {
@@ -49,6 +50,7 @@ local FALLBACK_ICONS = {
 	charm = {605},
 	silence = {15487, 1766},
 	root = {339, 122},
+	randomroot = {19185, 12494},
 }
 -- pet spells your class always has, even while that pet isn't out
 local CLASS_PET_SPELLS = {WARLOCK = {[6358] = true}} -- Seduction
@@ -66,6 +68,9 @@ local PERCENT_COLOR = {
 local DEFAULT_DURATION = 10 -- seconds, for the few spells the game data gives no length for
 local DUPLICATE_WINDOW = 1 -- a second report of the same group on the same player this soon is the same cast
 local DEBUFF_CHECKS = {0.3, 0.8} -- seconds after a cast to look for its debuff
+local FLIGHT_CHECK = 0.4 -- a bomb or a charge still on its way: look again this often, until it can have arrived
+local FLIGHT_MARGIN = 0.4 -- seconds after the longest flight that XNDR still looks
+local MAX_LONGER = 5 -- seconds a CC that a talent lengthens may run past its plain length
 local TEST_PERIODS = {25, 20, 15} -- the test preview's countdowns for the three stages, looping
 
 local DEFAULTS = {
@@ -81,7 +86,7 @@ local DEFAULTS = {
 
 local db -- XNDRDB once the saved settings are loaded
 
--- [unit key][group] = {count = 1..3, applied, ccEnds, expires, watch = {key, ids, filter}}
+-- [unit key][group] = {count = 1..3, applied, ccEnds, latestEnd, expires, watch = {key, ids, filter, exact}}
 local tracked = {}
 -- who your casts in flight were aimed at, by cast GUID
 local sentTargets = {}
@@ -325,23 +330,27 @@ end
 -- debuffs on the enemies in view just before a cast, by filter and unit key, to compare with
 -- afterwards: your own debuffs for your casts, all debuffs for your pet's
 local PLAYER_FILTER, PET_FILTER = "HARMFUL|PLAYER", "HARMFUL"
-local snapshots = {[PLAYER_FILTER] = {}, [PET_FILTER] = {}}
+local snapshots = {[PLAYER_FILTER] = {}, [PET_FILTER] = {}} -- the newest, by filter
+local castSnapshots = {} -- [cast GUID] = {time, taken}: each cast keeps its own, so a later cast can't move it
 local SNAPSHOT_AGE = 10
 
 local function TakeSnapshots(filter)
 	local now = GetTime()
+	local taken = {}
 	for _, unit in ipairs(WATCH_UNITS) do
 		local key = IsEnemyPlayer(unit) and UnitKey(unit)
 		if key then
 			local ids = DebuffIDs(unit, filter)
-			snapshots[filter][key] = ids and {ids = ids, time = now} or nil
+			taken[key] = ids and {ids = ids, time = now} or nil
 		end
 	end
+	snapshots[filter] = taken
+	return taken
 end
 
 -- the debuffs that appeared on the unit since the snapshot (a set, maybe empty), or nil if unknown
-local function NewDebuffs(unit, key, filter)
-	local before = snapshots[filter][key]
+local function NewDebuffs(unit, key, filter, taken)
+	local before = (taken or snapshots[filter])[key]
 	if not before or GetTime() - before.time > SNAPSHOT_AGE then
 		return nil
 	end
@@ -357,6 +366,47 @@ local function NewDebuffs(unit, key, filter)
 	end
 	return new
 end
+
+-- which of the new debuffs is the CC itself, when the client says (out of combat it shows the names).
+-- exact = true: those IDs are only the CC, so it can be watched for lasting longer than planned
+-- nil when the names are readable and none of the new debuffs is the CC.
+local function CCDebuffs(unit, new, debuffName, debuffID, filter, early)
+	local count = 0
+	for _ in pairs(new) do
+		count = count + 1
+	end
+	local get = C_UnitAuras and C_UnitAuras.GetAuraDataByAuraInstanceID
+	if get then
+		local matched, readable = {}, true
+		for id in pairs(new) do
+			local ok, aura = pcall(get, unit, id)
+			aura = ok and Plain(aura) or nil
+			local name = aura and Plain(aura.name)
+			local spellID = aura and Plain(aura.spellId)
+			if not (name or spellID) then
+				readable = false
+				break
+			elseif name == debuffName or (debuffID and spellID == debuffID) then
+				matched[id] = true
+			end
+		end
+		if readable then
+			if next(matched) then
+				return matched, true
+			end
+			return nil, false
+		end
+	end
+	-- a single new debuff of yours, seen right after the cast, is the CC; with more (a DoT at the same
+	-- moment), later on (a bomb still flying), or any debuff for your pet's casts, XNDR can't tell
+	return new, early and count == 1 and filter == PLAYER_FILTER
+end
+
+-- casts on each player still being looked for, and the debuffs already counted for a cast, so one
+-- debuff never counts for two casts
+local pending = {} -- [unit key] = {[check] = true}
+local claimed = {} -- [unit key] = {[aura instance ID] = time}
+local CLAIM_AGE = 60
 
 --[[ Tracking ]]--
 
@@ -380,6 +430,7 @@ local function Record(key, label, info, spellName, watch)
 	end
 	entry.applied = now
 	entry.ccEnds = now + (info[2] or DEFAULT_DURATION) * MULTIPLIER[entry.count]
+	entry.latestEnd = entry.ccEnds + MAX_LONGER
 	entry.expires = entry.ccEnds + db.reset
 	entry.watch = watch
 	Debug(spellName .. " on " .. label .. ": " .. GROUP_NAMES[group] .. " application " .. entry.count
@@ -389,22 +440,54 @@ end
 -- counts a cast on a player once its debuff has had time to show; a cast that was grounded
 -- (Grounding Totem), resisted or immuned leaves no debuff and adds no DR.
 -- ifUnknown(unit) decides when the client won't say whether anything landed.
-local function ApplyToKey(key, label, info, spellName, filter, ifUnknown)
+local function ApplyToKey(key, label, info, spellName, filter, ifUnknown, taken)
 	filter = filter or PLAYER_FILTER
-	local check = 1
+	local me = {start = GetTime()}
+	pending[key] = pending[key] or {}
+	pending[key][me] = true
+	-- another cast of yours on this player, made after this one, that is still being looked for
+	local function NewerPending()
+		for other in pairs(pending[key] or {}) do
+			if other ~= me and other.start > me.start then
+				return true
+			end
+		end
+		return false
+	end
+	-- the debuff can be called differently from the spell (Charge -> Charge Stun)
+	local debuffName = info[6] and SpellName(info[6]) or spellName
+	-- a thrown bomb or a charge lands later than a plain cast: keep looking until it can have arrived
+	local lastCheck = math.max(DEBUFF_CHECKS[#DEBUFF_CHECKS], (info[5] or 0) + FLIGHT_MARGIN)
+	local check, elapsed = 1, DEBUFF_CHECKS[1]
 	local function Check()
 		local unit = UnitForKey(key)
-		local landed, new
+		local landed, new, byName
 		if unit then
-			new = NewDebuffs(unit, key, filter)
-			landed = HasDebuff(unit, spellName)
+			new = NewDebuffs(unit, key, filter, taken)
+			if new and claimed[key] then
+				for id in pairs(claimed[key]) do
+					new[id] = nil -- already counted for another cast
+				end
+			end
+			byName = HasDebuff(unit, debuffName)
+			landed = byName
 			if landed == nil and new then
 				landed = next(new) ~= nil -- names hidden in combat: any new debuff of yours
 			end
 		end
-		if landed == false and DEBUFF_CHECKS[check + 1] then
+		-- a debuff that could be anyone's: while a newer cast on this player is still being looked
+		-- for, let that one take its debuff first
+		local unsure = landed and byName == nil and NewerPending()
+		if (landed == false or unsure) and elapsed < lastCheck then
 			check = check + 1
-			C_Timer.After(DEBUFF_CHECKS[check] - DEBUFF_CHECKS[check - 1], Check)
+			local nextAt = DEBUFF_CHECKS[check] or math.min(elapsed + FLIGHT_CHECK, lastCheck)
+			C_Timer.After(nextAt - elapsed, Check)
+			elapsed = nextAt
+		else
+			pending[key][me] = nil
+		end
+		if pending[key][me] then
+			return
 		elseif landed == false then
 			Debug(spellName .. " on " .. label .. ": no debuff landed (grounded, resisted, immune or out of reach), not counted")
 		elseif landed == nil and ifUnknown and not ifUnknown(unit) then
@@ -413,14 +496,25 @@ local function ApplyToKey(key, label, info, spellName, filter, ifUnknown)
 			if landed == nil then
 				Debug(spellName .. " on " .. label .. ": can't see the debuffs, counted anyway")
 			end
-			local watch = new and next(new) and {key = key, ids = new, filter = filter} or nil
+			local watch
+			if new and next(new) then
+				local early = elapsed <= DEBUFF_CHECKS[#DEBUFF_CHECKS]
+				local ids, exact = CCDebuffs(unit, new, debuffName, info[6], filter, early)
+				if ids then
+					watch = {key = key, ids = ids, filter = filter, exact = exact}
+					claimed[key] = claimed[key] or {}
+					for id in pairs(ids) do
+						claimed[key][id] = GetTime()
+					end
+				end
+			end
 			Record(key, label, info, spellName, watch)
 		end
 	end
 	C_Timer.After(DEBUFF_CHECKS[1], Check)
 end
 
-local function Apply(unit, info, spellName, filter, ifUnknown)
+local function Apply(unit, info, spellName, filter, ifUnknown, taken)
 	if not IsEnemyPlayer(unit) then
 		return
 	end
@@ -429,7 +523,7 @@ local function Apply(unit, info, spellName, filter, ifUnknown)
 		Debug(spellName .. ": the client hides who the target is, not counted")
 		return
 	end
-	ApplyToKey(key, UnitLabel(unit), info, spellName, filter, ifUnknown)
+	ApplyToKey(key, UnitLabel(unit), info, spellName, filter, ifUnknown, taken)
 end
 
 -- remembers who a cast was aimed at when you pressed it, so switching targets mid-cast
@@ -441,7 +535,13 @@ local function OnSpellSent(castGUID, targetName, spellID)
 	end
 	spellID = Plain(spellID)
 	if spellID and SpellInfo(spellID) then
-		TakeSnapshots(PLAYER_FILTER)
+		local now = GetTime()
+		for guid, cast in pairs(castSnapshots) do
+			if now - cast.time > SNAPSHOT_AGE then
+				castSnapshots[guid] = nil -- a cast that never finished
+			end
+		end
+		castSnapshots[castGUID] = {time = now, taken = TakeSnapshots(PLAYER_FILTER)}
 	end
 	local unit = UnitByName(Plain(targetName)) or "target"
 	if IsEnemyPlayer(unit) and UnitKey(unit) then
@@ -463,8 +563,10 @@ local function OnSpellSucceeded(unit, castGUID, spellID)
 	spellID = Plain(spellID)
 	castGUID = Plain(castGUID)
 	local sent = castGUID and sentTargets[castGUID]
+	local cast = castGUID and castSnapshots[castGUID]
 	if castGUID then
 		sentTargets[castGUID] = nil
+		castSnapshots[castGUID] = nil
 	end
 	local info = spellID and SpellInfo(spellID)
 	if not info then
@@ -472,6 +574,7 @@ local function OnSpellSucceeded(unit, castGUID, spellID)
 	end
 	local spellName = SpellName(spellID) or tostring(spellID)
 	local filter = unit == "pet" and PET_FILTER or PLAYER_FILTER
+	local taken = cast and cast.taken or snapshots[filter] -- the debuffs before this cast
 	Debug(unit .. " cast " .. spellName .. " (" .. spellID .. ", " .. GROUP_NAMES[info[1]] .. ")")
 
 	if info[3] then
@@ -483,25 +586,26 @@ local function OnSpellSucceeded(unit, castGUID, spellID)
 			local key = IsEnemyPlayer(victim) and UnitKey(victim)
 			if key and not done[key] then
 				done[key] = true
-				Apply(victim, info, spellName, filter, ifUnknown)
+				Apply(victim, info, spellName, filter, ifUnknown, taken)
 			end
 		end
 	elseif unit == "pet" then
-		Apply(IsEnemyPlayer("pettarget") and "pettarget" or "target", info, spellName, filter)
+		Apply(IsEnemyPlayer("pettarget") and "pettarget" or "target", info, spellName, filter, nil, taken)
 	elseif sent then
-		ApplyToKey(sent.key, sent.label, info, spellName, filter)
+		ApplyToKey(sent.key, sent.label, info, spellName, filter, nil, taken)
 	elseif sent == nil then
-		Apply("target", info, spellName, filter) -- no record of the cast being sent: assume your target
+		Apply("target", info, spellName, filter, nil, taken) -- no record of the cast being sent: assume your target
 	end
 end
 
 -- a CC that visibly ended early (broken by damage, dispelled, trinketed): the DR starts
--- running out from now instead of from the latest possible end
+-- running out from now instead of from the latest possible end. A CC that is still on after its
+-- plain length (a talent made it longer, like Improved Gouge): the end moves along with it.
 local function WatchEnds(now)
 	for key, groups in pairs(tracked) do
 		for _, entry in pairs(groups) do
 			local watch = entry.watch
-			if watch and entry.ccEnds > now then
+			if watch then
 				local unit = UnitForKey(key)
 				local ids = unit and DebuffIDs(unit, watch.filter)
 				if ids then
@@ -513,9 +617,18 @@ local function WatchEnds(now)
 						end
 					end
 					if not left then
-						entry.ccEnds = now
-						entry.expires = now + db.reset
+						if entry.ccEnds > now then
+							entry.ccEnds = now
+							entry.expires = now + db.reset
+						end
 						entry.watch = nil
+					elseif entry.ccEnds <= now then
+						if watch.exact and now < entry.latestEnd then
+							entry.ccEnds = now
+							entry.expires = now + db.reset
+						else
+							entry.watch = nil -- not sure it's the CC, or far too long: stop following it
+						end
 					end
 				end
 			end
@@ -524,6 +637,21 @@ local function WatchEnds(now)
 end
 
 local function ForgetExpired(now)
+	for key, ids in pairs(claimed) do
+		for id, time in pairs(ids) do
+			if now - time > CLAIM_AGE then
+				ids[id] = nil
+			end
+		end
+		if not next(ids) then
+			claimed[key] = nil
+		end
+	end
+	for key, checks in pairs(pending) do
+		if not next(checks) then
+			pending[key] = nil
+		end
+	end
 	for key, groups in pairs(tracked) do
 		for group, entry in pairs(groups) do
 			if entry.expires <= now then
@@ -920,6 +1048,7 @@ local function CreateOptions()
 	resetPositions:SetPoint("BOTTOM", 0, 48)
 	local clear = CreateButton(options, "Clear tracked DR", 220, function()
 		wipe(tracked)
+		wipe(claimed)
 		UpdateAll()
 	end)
 	clear:SetPoint("BOTTOM", 0, 18)
@@ -1112,6 +1241,7 @@ SlashCmdList.XNDR = function(message)
 		UpdateMinimapButton()
 	elseif command == "clear" then
 		wipe(tracked)
+		wipe(claimed)
 		UpdateAll()
 		Print("cleared.")
 	elseif command == "probe" then

@@ -3,6 +3,21 @@
 What changed in each version, newest first. Download a version from the
 [Releases page](https://github.com/XNWLK/XNDR/releases).
 
+## v2.1.0
+
+Up to date with the newest WoW: Forever client (build 71542, December 2026), and more exact counting.
+
+- New DR group in that build, **random roots**: Counterattack, Entrapment and Frostbite (Improved Wing Clip and
+  Improved Hamstring too, but those proc on their own and can't be counted). Entrapment no longer shares DR with
+  Entangling Roots and Frost Nova, and Counterattack now has DR.
+- Turn Evil (the Paladin talent that replaces Turn Undead) counts as a fear.
+- Bombs, grenades and charges count when they take longer to arrive: a grenade thrown from 40 yards flies almost two
+  seconds, and XNDR now keeps looking for its debuff that long.
+- Charge and Intercept count out of combat too, where XNDR checks the debuff by name (it is called Charge Stun, not
+  Charge).
+- When a talent makes your CC last longer (Improved Gouge, Improved Intimidating Shout and the like), the countdown
+  waits for the CC to end instead of starting early.
+
 ## v2.0.0
 
 XNDR now works for every class.

@@ -37,8 +37,8 @@ diagonal: Fear and Seduction for a Warlock's fears, Sap and Gouge for a Rogue's 
 ## The DR groups of WoW: Forever
 
 Which spell shares DR with which comes straight from Forever's own game data, so it matches the game, including
-Forever's changes (Entrapment got its DR on October 8, for example). Spells in the same group share one DR; different
-groups don't touch each other.
+Forever's changes (in December, Entrapment and Counterattack moved into a new group of their own, random roots).
+Spells in the same group share one DR; different groups don't touch each other.
 
 | Group | Spells | Items |
 |---|---|---|
@@ -46,12 +46,13 @@ groups don't touch each other.
 | **Kidney Shot** | Kidney Shot, Between the Eyes (its own group, apart from the other stuns) | |
 | **Random stuns** | Stuns that proc from talents (Impact, Pyroclasm); counted only when the game reports them as your cast | Linken's Boomerang |
 | **Incapacitates** | Polymorph, Sap, Gouge, Repentance, Hibernate, Scatter Shot, Banish, Shackle Undead, Chastise, Confounding Flash | Sleep and Polymorph items, Reckless Charge |
-| **Fears** | Fear, Howl of Terror, Seduction (Succubus), Psychic Scream, Intimidating Shout, Scare Beast, Turn Undead | Flash Bomb and other fear items |
+| **Fears** | Fear, Howl of Terror, Seduction (Succubus), Psychic Scream, Intimidating Shout, Scare Beast, Turn Undead, Turn Evil | Flash Bomb and other fear items |
 | **Mind Control** | Mind Control, Subjugate Demon | Gnomish Mind Control Cap and other charm items |
 | **Silences** | Silence, plus the silence from Kick, Shield Bash and Counterspell with their talents (Improved Kick, Improved Shield Bash, Improved Counterspell) | Arcane Bomb, Arcane Megabomb, EZ-Thro Mana and Radiation Bombs |
-| **Roots** | Entangling Roots, Frost Nova, Entrapment, Web (spider) | Infernal Lasso |
+| **Roots** | Entangling Roots, Frost Nova, Web (spider) | Infernal Lasso |
+| **Random roots** | Counterattack, plus Entrapment and Frostbite when the game reports them as your cast. Improved Wing Clip and Improved Hamstring are in this group too, but they proc on their own, so they can't be counted. | |
 
-**No DR at all on Forever:** Death Coil, Blind, Disarm, Riposte, Counterattack and Spell Lock's silence. XNDR doesn't
+**No DR at all on Forever:** Death Coil, Blind, Disarm, Riposte and Spell Lock's silence. XNDR doesn't
 show them, because the game doesn't diminish them.
 
 ## Settings
@@ -86,12 +87,14 @@ minimap. The icons follow the size of your target and focus frames, so scaling t
 - **Only your own CC counts.** The Forever client gives addons no combat log and hides other players' casts, so XNDR
   only sees what you and your pet cast. A stun from someone else in your group is not counted.
 - **Only what landed counts.** Shortly after each cast XNDR checks whether a new debuff of yours appeared on the
-  player. A cast eaten by a Grounding Totem, resisted, immuned or out of reach adds no DR.
+  player. A cast eaten by a Grounding Totem, resisted, immuned or out of reach adds no DR. For bombs, grenades and
+  charges XNDR keeps looking until they can have arrived, so a grenade thrown from 40 yards still counts.
 - **Area spells** (Psychic Scream, Frost Nova, Howl of Terror, War Stomp, bombs) count on your target and your focus,
   each only if it landed on them.
 - **The countdown is the latest it can be.** When XNDR sees the debuff disappear early (broken by damage, dispelled),
-  the DR starts running out from that moment. When it can't see that, it counts as if the CC ran its full (diminished)
-  length.
+  the DR starts running out from that moment. When a talent makes your CC last longer (Improved Gouge, Improved
+  Intimidating Shout), the countdown waits for it to end. When it can't see the debuff, it counts as if the CC ran its
+  full (diminished) length.
 - **Not counted:** traps (Freezing Trap) and totems, because the game doesn't say who walked into them, and most effects
   that proc on their own from talents, seals or weapons (Blackout, Mace Stun, Seal of Justice), since you never cast
   them.
