@@ -108,7 +108,15 @@ minimap. The icons follow the size of your target and focus frames, so scaling t
 at its top) by `tools/gen-spells.js`. `tools/check-api.js` checks every game function the addon uses against the
 Forever client's published lists; `tools/test.js` plays casts against stand-in players outside the game.
 
+## License
+
+Copyright (c) 2026 XNWLK. This project is free software under the GNU General Public License, version 3 (GPL-3.0): you may
+use, change and share it, and a version you share must come under the same license, with its source code. The full text
+is in [LICENSE](LICENSE). It comes without any warranty.
+
+The license covers Xn's own work only, not the game's names, icons and data.
+
 ## Notice
 
 World of Warcraft and Warcraft are trademarks of Blizzard Entertainment, Inc. This is a fan project, not affiliated
-with or endorsed by Blizzard. Spell names and icons belong to their owner.
+with or endorsed by Blizzard. Spell names, icons and game data belong to their owner.
